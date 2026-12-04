@@ -1,0 +1,8 @@
+{
+  "name": "openclaw-paperclip-run-key",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "openclaw": { "extensions": ["./index.ts"] },
+  "scripts": { "test": "node --test --experimental-strip-types index.test.ts" }
+}
