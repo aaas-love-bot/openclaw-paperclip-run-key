@@ -122,6 +122,16 @@ test("expired push without a run id in the wake: no key, and it is logged", () =
   assert.deepEqual(getEnvWithFallback("agent:seatE:x", { keyPathTemplate: tpl, log: (m: string) => logs.push(m) }, 5000), {});
   assert.ok(logs.some((m) => m.includes("expired")), "the refusal is logged");
 });
+test("expired push without a run id: the second and later execs get no key either; a new push wins", () => {
+  seat("seatE3", key("fileE3"));
+  setToken("agent:seatE3:x", "pushE3", 1, 1000);
+  const o = { keyPathTemplate: tpl, log: () => {} };
+  assert.deepEqual(getEnvWithFallback("agent:seatE3:x", o, 5000), {}, "first exec after expiry");
+  assert.deepEqual(getEnvWithFallback("agent:seatE3:x", o, 6000), {}, "second exec must not read the seat file key");
+  assert.deepEqual(getEnvWithFallback("agent:seatE3:x", o, 7000), {}, "third exec too");
+  setToken("agent:seatE3:x", "pushE3b", 3600, 8000);
+  assert.deepEqual(getEnvWithFallback("agent:seatE3:x", o, 9000), { PAPERCLIP_API_KEY: "pushE3b" }, "a new push overwrites the expired entry");
+});
 test("expired push with a run id in the wake: the seat file is used with that run id", () => {
   seat("seatE2", key("fileE2"));
   setToken("agent:seatE2:paperclip:run:run-E2", "pushE2", 1, 1000);
