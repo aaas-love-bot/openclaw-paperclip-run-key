@@ -1,7 +1,14 @@
 {
   "id": "paperclip-run-key",
   "name": "Paperclip run key",
-  "description": "Holds the run-scoped Paperclip token in memory per session and exposes it as PAPERCLIP_API_KEY to exec.",
+  "description": "Holds the run-scoped Paperclip token in memory per session and exposes it as PAPERCLIP_API_KEY, PAPERCLIP_RUN_ID and PAPERCLIP_API_URL to exec.",
   "activation": { "onStartup": true },
-  "configSchema": { "type": "object", "additionalProperties": false, "properties": { "claimedApiKeyPath": { "type": "string", "description": "Fallback key file (JSON {token} or plain text) read in-process when no token was pushed" } } }
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "claimedApiKeyPathTemplate": { "type": "string", "pattern": "\\{agentId\\}", "description": "Per-seat fallback key file, must contain {agentId} (JSON {token, runId?} or plain text), read in-process when no token was pushed" },
+      "apiUrl": { "type": "string", "description": "Paperclip API URL exported as PAPERCLIP_API_URL on the fallback path" }
+    }
+  }
 }
