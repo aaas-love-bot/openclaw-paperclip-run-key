@@ -3,5 +3,5 @@
   "name": "Paperclip run key",
   "description": "Holds the run-scoped Paperclip token in memory per session and exposes it as PAPERCLIP_API_KEY to exec.",
   "activation": { "onStartup": true },
-  "configSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+  "configSchema": { "type": "object", "additionalProperties": false, "properties": { "claimedApiKeyPath": { "type": "string", "description": "Fallback key file (JSON {token} or plain text) read in-process when no token was pushed" } } }
 }

@@ -1,6 +1,8 @@
 let definePluginEntry: any;
 try { ({ definePluginEntry } = await import("openclaw/plugin-sdk/plugin-entry")); } catch { definePluginEntry = (x: any) => x; }
 
+import { readFileSync } from "node:fs";
+
 const tokens = new Map<string, { token: string; exp: number }>();
 
 export function setToken(sessionKey: string, token: string, ttlSec = 3600, now = Date.now()) {
@@ -11,6 +13,19 @@ export function getEnv(sessionKey: string | undefined, now = Date.now()): Record
   if (!e) return {};
   if (e.exp <= now) { tokens.delete(sessionKey!); return {}; }
   return { PAPERCLIP_API_KEY: e.token };
+}
+
+// Fallback (OPE-11671): no pushed token (continued/automation wake) -> read the seat's
+// claimedApiKeyPath inside the gateway process. The value is never logged.
+export function getEnvWithFallback(sessionKey: string | undefined, keyPath?: string, now = Date.now()): Record<string, string> {
+  const pushed = getEnv(sessionKey, now);
+  if (pushed.PAPERCLIP_API_KEY || !keyPath) return pushed;
+  try {
+    const raw = readFileSync(keyPath, "utf8").trim();
+    let token = raw;
+    try { const j = JSON.parse(raw); if (j && typeof j.token === "string") token = j.token; } catch { /* plain text key */ }
+    return token ? { PAPERCLIP_API_KEY: token } : {};
+  } catch { return {}; }
 }
 
 export default definePluginEntry({
@@ -26,6 +41,6 @@ export default definePluginEntry({
       setToken(sessionKey, token, typeof ttlSec === "number" ? ttlSec : 3600);
       respond(true, { ok: true });
     });
-    api.on("resolve_exec_env", (event: any, ctx: any) => getEnv(event?.sessionKey ?? ctx?.sessionKey));
+    api.on("resolve_exec_env", (event: any, ctx: any) => getEnvWithFallback(event?.sessionKey ?? ctx?.sessionKey, api?.pluginConfig?.claimedApiKeyPath));
   },
 });
