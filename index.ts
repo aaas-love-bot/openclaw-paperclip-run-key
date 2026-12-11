@@ -1,31 +1,152 @@
 let definePluginEntry: any;
 try { ({ definePluginEntry } = await import("openclaw/plugin-sdk/plugin-entry")); } catch { definePluginEntry = (x: any) => x; }
 
-const tokens = new Map<string, { token: string; exp: number }>();
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { relative, resolve } from "node:path";
 
-export function setToken(sessionKey: string, token: string, ttlSec = 3600, now = Date.now()) {
-  tokens.set(sessionKey, { token, exp: now + Math.min(ttlSec, 86400) * 1000 });
+type RunMeta = { runId?: string; apiUrl?: string };
+const tokens = new Map<string, { token: string; exp: number } & RunMeta>();
+
+// Builds the exec env. Only non-empty values are set; values are never logged.
+function envOf(token: string, runId?: string, apiUrl?: string): Record<string, string> {
+  const env: Record<string, string> = { PAPERCLIP_API_KEY: token };
+  if (runId) env.PAPERCLIP_RUN_ID = runId;
+  if (apiUrl) env.PAPERCLIP_API_URL = apiUrl;
+  return env;
+}
+
+export function setToken(sessionKey: string, token: string, ttlSec = 3600, now = Date.now(), meta: RunMeta = {}) {
+  tokens.set(sessionKey, { token, exp: now + Math.min(ttlSec, 86400) * 1000, runId: meta.runId, apiUrl: meta.apiUrl });
 }
 export function getEnv(sessionKey: string | undefined, now = Date.now()): Record<string, string> {
   const e = sessionKey ? tokens.get(sessionKey) : undefined;
   if (!e) return {};
   if (e.exp <= now) { tokens.delete(sessionKey!); return {}; }
-  return { PAPERCLIP_API_KEY: e.token };
+  return envOf(e.token, e.runId, e.apiUrl);
+}
+
+// The calling seat: ctx.agentId if the host passes it, else the OpenClaw session key "agent:<id>:...".
+export function agentIdFrom(sessionKey: string | undefined, ctx: any): string | undefined {
+  if (typeof ctx?.agentId === "string" && ctx.agentId) return ctx.agentId;
+  const m = /^agent:([^:]+):/.exec(sessionKey ?? "");
+  return m ? m[1] : undefined;
+}
+
+// One key file per seat. The template must contain {agentId}; a gateway-wide path would hand
+// every seat the same key, so it is refused. Ids that could leave the directory are refused too.
+export function keyPathFor(template: string | undefined, agentId: string | undefined): string | undefined {
+  if (!template || !agentId || !template.includes("{agentId}")) return undefined;
+  if (!/^[A-Za-z0-9_-]+$/.test(agentId)) return undefined;
+  return template.split("{agentId}").join(agentId);
+}
+
+// The Paperclip run of the current wake. The gateway adapter's "run" session strategy names the
+// session agent:<agentId>:paperclip:run:<runId>; other session keys carry no run id.
+export function runIdFrom(sessionKey: string | undefined): string | undefined {
+  const m = /^agent:[^:]+:paperclip:run:([A-Za-z0-9_-]+)$/.exec(sessionKey ?? "");
+  return m ? m[1] : undefined;
+}
+
+// Key file: the claim-api-key JSON {token, ...}. Only a one-line printable token is used; plain
+// text, multi-line text and JSON without such a token are refused, never injected as the key.
+// A runId in the file is ignored: the run id comes from the current wake.
+export function parseKeyFile(text: string): { token: string } | undefined {
+  let j: any;
+  try { j = JSON.parse(text); } catch { return undefined; }
+  const token = typeof j?.token === "string" ? j.token.trim() : "";
+  return /^[\x21-\x7e]+$/.test(token) ? { token } : undefined;
+}
+
+export const MAX_KEY_FILE_BYTES = 8192;
+
+// The directory the seat part of the template starts in, e.g. /keys for /keys/{agentId}/key.json.
+function seatBase(template: string): string {
+  const i = template.indexOf("{agentId}");
+  const cut = Math.max(template.lastIndexOf("/", i), template.lastIndexOf("\\", i));
+  return cut < 0 ? "." : cut === 0 ? template.slice(0, 1) : template.slice(0, cut);
+}
+
+// Reads the seat's key file without following links: no symlink anywhere below the seat base
+// (the real path must be exactly the expected one), a regular file only (no FIFO or device),
+// opened with O_NOFOLLOW|O_NONBLOCK where the platform has them, and at most MAX_KEY_FILE_BYTES.
+export function readSeatKeyFile(path: string, base: string): { text: string } | { err: string } {
+  let real: string, expected: string;
+  try {
+    const realBase = realpathSync(base);
+    expected = resolve(realBase, relative(resolve(base), resolve(path)));
+    real = realpathSync(path);
+  } catch (e: any) { return { err: e?.code ?? "read error" }; }
+  if (real !== expected) return { err: "key path leaves the seat directory through a link" };
+  let st;
+  try { st = lstatSync(path); } catch (e: any) { return { err: e?.code ?? "read error" }; }
+  if (!st.isFile()) return { err: "key path is not a regular file" };
+  if (st.size > MAX_KEY_FILE_BYTES) return { err: "key file above the size cap" };
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)); }
+  catch (e: any) { return { err: e?.code ?? "open error" }; }
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) return { err: "key path is not a regular file" };
+    if (fst.size > MAX_KEY_FILE_BYTES) return { err: "key file above the size cap" };
+    const buf = Buffer.alloc(fst.size);
+    const n = readSync(fd, buf, 0, fst.size, 0);
+    return { text: buf.subarray(0, n).toString("utf8") };
+  } catch (e: any) {
+    return { err: e?.code ?? "read error" };
+  } finally { closeSync(fd); }
+}
+
+export type FallbackOpts = { keyPathTemplate?: string; apiUrl?: string; ctx?: any; log?: (msg: string) => void };
+
+// Pushed token first; the configured apiUrl fills in when the push had none.
+// Fallback (OPE-11671): no pushed token (continued/automation wake) -> read the calling seat's
+// own key file inside the gateway process, with the current wake's run id. An expired push only
+// falls back when the wake carries a run id; otherwise no key is set and that is logged.
+export function getEnvWithFallback(sessionKey: string | undefined, opts: FallbackOpts = {}, now = Date.now()): Record<string, string> {
+  const runId = runIdFrom(sessionKey);
+  const e = sessionKey ? tokens.get(sessionKey) : undefined;
+  if (e && e.exp > now) return envOf(e.token, e.runId, e.apiUrl ?? opts.apiUrl);
+  if (e) {
+    if (!runId) {
+      // Keep the expired entry: it marks this session as push-keyed, so every later exec stays
+      // keyless too, until a new push overwrites it. Deleting it here would let the second exec
+      // fall through to the seat key file.
+      opts.log?.("paperclip-run-key: pushed run key expired and this wake has no run id; no key set (no fallback to the seat key file)");
+      return {};
+    }
+    tokens.delete(sessionKey!);
+  }
+  const path = keyPathFor(opts.keyPathTemplate, agentIdFrom(sessionKey, opts.ctx));
+  if (!path) return {};
+  const read = readSeatKeyFile(path, seatBase(opts.keyPathTemplate!));
+  if ("err" in read) { opts.log?.(`paperclip-run-key: no key file for seat (${read.err})`); return {}; }
+  const parsed = parseKeyFile(read.text);
+  if (!parsed) { opts.log?.("paperclip-run-key: key file has no usable token"); return {}; }
+  if (!runId) opts.log?.("paperclip-run-key: seat key set without PAPERCLIP_RUN_ID (this wake has no run id)");
+  return envOf(parsed.token, runId, opts.apiUrl);
 }
 
 export default definePluginEntry({
   id: "paperclip-run-key",
   name: "Paperclip run key",
-  description: "Run-scoped PAPERCLIP_API_KEY in exec env, memory only",
+  description: "Run-scoped PAPERCLIP_API_KEY, PAPERCLIP_RUN_ID and PAPERCLIP_API_URL in exec env, memory only",
   register(api: any) {
     api.registerGatewayMethod("paperclip.runKey.set", ({ params, respond }: any) => {
-      const { sessionKey, token, ttlSec } = params ?? {};
+      const { sessionKey, token, ttlSec, runId, apiUrl } = params ?? {};
       if (typeof sessionKey !== "string" || typeof token !== "string" || !sessionKey || !token) {
         return respond(false, { error: "sessionKey and token required" });
       }
-      setToken(sessionKey, token, typeof ttlSec === "number" ? ttlSec : 3600);
+      setToken(sessionKey, token, typeof ttlSec === "number" ? ttlSec : 3600, Date.now(), {
+        runId: typeof runId === "string" ? runId : undefined,
+        apiUrl: typeof apiUrl === "string" ? apiUrl : undefined,
+      });
       respond(true, { ok: true });
     });
-    api.on("resolve_exec_env", (event: any, ctx: any) => getEnv(event?.sessionKey ?? ctx?.sessionKey));
+    api.on("resolve_exec_env", (event: any, ctx: any) => getEnvWithFallback(event?.sessionKey ?? ctx?.sessionKey, {
+      keyPathTemplate: api?.pluginConfig?.claimedApiKeyPathTemplate,
+      apiUrl: api?.pluginConfig?.apiUrl,
+      ctx: { agentId: event?.agentId ?? ctx?.agentId },
+      log: (m: string) => api?.logger?.warn?.(m),
+    }));
   },
 });
