@@ -16,3 +16,7 @@ When no key was pushed for the session, the plugin reads the calling seat's own 
 - `PAPERCLIP_RUN_ID` always comes from the current wake's session key, never from the file.
 - When a pushed key has expired and the wake carries no run id, no key is set for that session, on this and every
   later exec, until a new push replaces it. There is no fallback to the seat key file in that case.
+
+## Upgrading from 0.1.0
+
+Breaking: rename `claimedApiKeyPath` to `claimedApiKeyPathTemplate` (with `{agentId}`). See CHANGELOG.md.
