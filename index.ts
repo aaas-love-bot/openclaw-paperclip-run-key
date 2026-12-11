@@ -1,7 +1,8 @@
 let definePluginEntry: any;
 try { ({ definePluginEntry } = await import("openclaw/plugin-sdk/plugin-entry")); } catch { definePluginEntry = (x: any) => x; }
 
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { relative, resolve } from "node:path";
 
 type RunMeta = { runId?: string; apiUrl?: string };
 const tokens = new Map<string, { token: string; exp: number } & RunMeta>();
@@ -39,34 +40,87 @@ export function keyPathFor(template: string | undefined, agentId: string | undef
   return template.split("{agentId}").join(agentId);
 }
 
-// Key file: JSON {token, runId?} or a plain-text key. JSON-looking content without a string
-// token is refused, never used raw as the key.
-export function parseKeyFile(text: string): { token: string; runId?: string } | undefined {
-  const raw = text.trim();
-  if (!raw) return undefined;
-  if (raw.startsWith("{") || raw.startsWith("[") || raw.startsWith("\"")) {
-    let j: any;
-    try { j = JSON.parse(raw); } catch { return undefined; }
-    if (!j || typeof j.token !== "string" || !j.token.trim()) return undefined;
-    return typeof j.runId === "string" && j.runId ? { token: j.token.trim(), runId: j.runId } : { token: j.token.trim() };
-  }
-  return { token: raw };
+// The Paperclip run of the current wake. The gateway adapter's "run" session strategy names the
+// session agent:<agentId>:paperclip:run:<runId>; other session keys carry no run id.
+export function runIdFrom(sessionKey: string | undefined): string | undefined {
+  const m = /^agent:[^:]+:paperclip:run:([A-Za-z0-9_-]+)$/.exec(sessionKey ?? "");
+  return m ? m[1] : undefined;
+}
+
+// Key file: the claim-api-key JSON {token, ...}. Only a one-line printable token is used; plain
+// text, multi-line text and JSON without such a token are refused, never injected as the key.
+// A runId in the file is ignored: the run id comes from the current wake.
+export function parseKeyFile(text: string): { token: string } | undefined {
+  let j: any;
+  try { j = JSON.parse(text); } catch { return undefined; }
+  const token = typeof j?.token === "string" ? j.token.trim() : "";
+  return /^[\x21-\x7e]+$/.test(token) ? { token } : undefined;
+}
+
+export const MAX_KEY_FILE_BYTES = 8192;
+
+// The directory the seat part of the template starts in, e.g. /keys for /keys/{agentId}/key.json.
+function seatBase(template: string): string {
+  const i = template.indexOf("{agentId}");
+  const cut = Math.max(template.lastIndexOf("/", i), template.lastIndexOf("\\", i));
+  return cut < 0 ? "." : cut === 0 ? template.slice(0, 1) : template.slice(0, cut);
+}
+
+// Reads the seat's key file without following links: no symlink anywhere below the seat base
+// (the real path must be exactly the expected one), a regular file only (no FIFO or device),
+// opened with O_NOFOLLOW|O_NONBLOCK where the platform has them, and at most MAX_KEY_FILE_BYTES.
+export function readSeatKeyFile(path: string, base: string): { text: string } | { err: string } {
+  let real: string, expected: string;
+  try {
+    const realBase = realpathSync(base);
+    expected = resolve(realBase, relative(resolve(base), resolve(path)));
+    real = realpathSync(path);
+  } catch (e: any) { return { err: e?.code ?? "read error" }; }
+  if (real !== expected) return { err: "key path leaves the seat directory through a link" };
+  let st;
+  try { st = lstatSync(path); } catch (e: any) { return { err: e?.code ?? "read error" }; }
+  if (!st.isFile()) return { err: "key path is not a regular file" };
+  if (st.size > MAX_KEY_FILE_BYTES) return { err: "key file above the size cap" };
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)); }
+  catch (e: any) { return { err: e?.code ?? "open error" }; }
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) return { err: "key path is not a regular file" };
+    if (fst.size > MAX_KEY_FILE_BYTES) return { err: "key file above the size cap" };
+    const buf = Buffer.alloc(fst.size);
+    const n = readSync(fd, buf, 0, fst.size, 0);
+    return { text: buf.subarray(0, n).toString("utf8") };
+  } catch (e: any) {
+    return { err: e?.code ?? "read error" };
+  } finally { closeSync(fd); }
 }
 
 export type FallbackOpts = { keyPathTemplate?: string; apiUrl?: string; ctx?: any; log?: (msg: string) => void };
 
+// Pushed token first; the configured apiUrl fills in when the push had none.
 // Fallback (OPE-11671): no pushed token (continued/automation wake) -> read the calling seat's
-// own key file inside the gateway process.
+// own key file inside the gateway process, with the current wake's run id. An expired push only
+// falls back when the wake carries a run id; otherwise no key is set and that is logged.
 export function getEnvWithFallback(sessionKey: string | undefined, opts: FallbackOpts = {}, now = Date.now()): Record<string, string> {
-  const pushed = getEnv(sessionKey, now);
-  if (pushed.PAPERCLIP_API_KEY) return pushed;
+  const runId = runIdFrom(sessionKey);
+  const e = sessionKey ? tokens.get(sessionKey) : undefined;
+  if (e && e.exp > now) return envOf(e.token, e.runId, e.apiUrl ?? opts.apiUrl);
+  if (e) {
+    tokens.delete(sessionKey!);
+    if (!runId) {
+      opts.log?.("paperclip-run-key: pushed run key expired and this wake has no run id; no key set (no fallback to the seat key file)");
+      return {};
+    }
+  }
   const path = keyPathFor(opts.keyPathTemplate, agentIdFrom(sessionKey, opts.ctx));
   if (!path) return {};
-  let text: string;
-  try { text = readFileSync(path, "utf8"); } catch (e: any) { opts.log?.(`paperclip-run-key: no key file for seat (${e?.code ?? "read error"})`); return {}; }
-  const parsed = parseKeyFile(text);
+  const read = readSeatKeyFile(path, seatBase(opts.keyPathTemplate!));
+  if ("err" in read) { opts.log?.(`paperclip-run-key: no key file for seat (${read.err})`); return {}; }
+  const parsed = parseKeyFile(read.text);
   if (!parsed) { opts.log?.("paperclip-run-key: key file has no usable token"); return {}; }
-  return envOf(parsed.token, parsed.runId, opts.apiUrl);
+  if (!runId) opts.log?.("paperclip-run-key: seat key set without PAPERCLIP_RUN_ID (this wake has no run id)");
+  return envOf(parsed.token, runId, opts.apiUrl);
 }
 
 export default definePluginEntry({
