@@ -1,0 +1,11 @@
+# Calls the shared Node test job (OPE-13330). Required check on main: node-test / test.
+name: test
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  node-test:
+    uses: aaas-love-bot/plugin-ci/.github/workflows/node-test.yml@96e5231c7387fe9d10fa0d4fee07134be3b99907
