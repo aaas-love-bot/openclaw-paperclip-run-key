@@ -107,11 +107,14 @@ export function getEnvWithFallback(sessionKey: string | undefined, opts: Fallbac
   const e = sessionKey ? tokens.get(sessionKey) : undefined;
   if (e && e.exp > now) return envOf(e.token, e.runId, e.apiUrl ?? opts.apiUrl);
   if (e) {
-    tokens.delete(sessionKey!);
     if (!runId) {
+      // Keep the expired entry: it marks this session as push-keyed, so every later exec stays
+      // keyless too, until a new push overwrites it. Deleting it here would let the second exec
+      // fall through to the seat key file.
       opts.log?.("paperclip-run-key: pushed run key expired and this wake has no run id; no key set (no fallback to the seat key file)");
       return {};
     }
+    tokens.delete(sessionKey!);
   }
   const path = keyPathFor(opts.keyPathTemplate, agentIdFrom(sessionKey, opts.ctx));
   if (!path) return {};
