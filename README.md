@@ -3,6 +3,16 @@
 OpenClaw plugin that puts a run-scoped `PAPERCLIP_API_KEY`, `PAPERCLIP_RUN_ID` and `PAPERCLIP_API_URL` into the exec
 environment, held in memory only (OPE-11671).
 
+## Wake harvest (0.3.0)
+
+The Paperclip `openclaw_gateway` adapter sends the run key only as a `PAPERCLIP_API_KEY=<token>` line in the
+wake message. The `before_prompt_build` hook reads that line into the per-session store, so every `exec` in the
+run gets the key as env and the agent never copies the key into a tool call. Grant the hook access:
+
+```json
+{ "plugins": { "entries": { "paperclip-run-key": { "enabled": true, "hooks": { "allowConversationAccess": true } } } } }
+```
+
 ## Seat key file (fallback)
 
 When no key was pushed for the session, the plugin reads the calling seat's own key file from

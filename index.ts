@@ -126,6 +126,39 @@ export function getEnvWithFallback(sessionKey: string | undefined, opts: Fallbac
   return envOf(parsed.token, runId, opts.apiUrl);
 }
 
+// Wake harvest (OPE-14018). The Paperclip openclaw_gateway adapter hands the run key only as
+// wake text (a line `PAPERCLIP_API_KEY=<token>`), never as env or a gateway-method push. Only a
+// whole line counts: a key quoted inside other text, a placeholder, a shell expression or a
+// "Load PAPERCLIP_API_KEY from <path>" line is not a key.
+const lineValue = (text: string, name: string): string | undefined => {
+  const m = new RegExp(`^\\s*${name}\\s*[=:]\\s*\`?([^\\s\`]+)\`?\\s*$`, "m").exec(text);
+  return m ? m[1] : undefined;
+};
+export function harvestFromMessage(text: unknown): ({ token: string } & RunMeta) | undefined {
+  if (typeof text !== "string" || !text) return undefined;
+  const token = lineValue(text, "PAPERCLIP_API_KEY");
+  if (!token || token.length < 20 || !/^[A-Za-z0-9._~+\/=-]+$/.test(token)) return undefined;
+  const runId = lineValue(text, "PAPERCLIP_RUN_ID");
+  const apiUrl = lineValue(text, "PAPERCLIP_API_URL");
+  return {
+    token,
+    runId: runId && /^[A-Za-z0-9_-]+$/.test(runId) ? runId : undefined,
+    apiUrl: apiUrl && /^https?:\/\//.test(apiUrl) ? apiUrl : undefined,
+  };
+}
+
+// Seconds until the JWT exp claim; undefined when the token is no JWT or has no exp.
+export function jwtTtlSec(token: string, now = Date.now()): number | undefined {
+  const part = token.split(".")[1];
+  if (!part) return undefined;
+  try {
+    const exp = JSON.parse(Buffer.from(part, "base64url").toString("utf8"))?.exp;
+    return typeof exp === "number" ? Math.floor(exp - now / 1000) : undefined;
+  } catch { return undefined; }
+}
+
+const PAPERCLIP_SESSION = /^agent:[^:]+:paperclip(:|$)/;
+
 export default definePluginEntry({
   id: "paperclip-run-key",
   name: "Paperclip run key",
@@ -141,6 +174,21 @@ export default definePluginEntry({
         apiUrl: typeof apiUrl === "string" ? apiUrl : undefined,
       });
       respond(true, { ok: true });
+    });
+    // Needs plugins.entries.paperclip-run-key.hooks.allowConversationAccess=true (non-bundled plugin).
+    // Adds no prompt context; a turn without a key line keeps the stored key.
+    api.on("before_prompt_build", (event: any, ctx: any) => {
+      const sessionKey = ctx?.sessionKey ?? event?.sessionKey;
+      if (typeof sessionKey !== "string" || !PAPERCLIP_SESSION.test(sessionKey)) return;
+      // currentUserMessage is optional per harness. A run-strategy session holds one run only, so its
+      // prompt is a safe fallback; an issue or shared session may hold older runs' keys, so it is not.
+      const text = typeof event?.currentUserMessage === "string" ? event.currentUserMessage
+        : runIdFrom(sessionKey) ? event?.prompt : undefined;
+      const h = harvestFromMessage(text);
+      if (!h) return;
+      const ttl = jwtTtlSec(h.token) ?? 3600;
+      if (ttl <= 0) { api?.logger?.warn?.("paperclip-run-key: wake key already expired; not stored"); return; }
+      setToken(sessionKey, h.token, ttl, Date.now(), { runId: runIdFrom(sessionKey) ?? h.runId, apiUrl: h.apiUrl });
     });
     api.on("resolve_exec_env", (event: any, ctx: any) => getEnvWithFallback(event?.sessionKey ?? ctx?.sessionKey, {
       keyPathTemplate: api?.pluginConfig?.claimedApiKeyPathTemplate,

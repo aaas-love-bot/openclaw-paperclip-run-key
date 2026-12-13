@@ -248,3 +248,11 @@ test("hook: the key never reaches the log", () => {
   on.before_prompt_build({ currentUserMessage: wake(t) }, { sessionKey: "agent:pool:paperclip:run:run-log" });
   assert.ok(warns.every((w) => !w.includes(t)));
 });
+test("hook: without currentUserMessage only a run session falls back to the prompt", () => {
+  const { on } = host();
+  const t = fakeJwt(Math.floor(Date.now() / 1000) + 600);
+  on.before_prompt_build({ prompt: wake(t) }, { sessionKey: "agent:pool:paperclip:run:run-p" });
+  assert.equal(on.resolve_exec_env({ sessionKey: "agent:pool:paperclip:run:run-p" }, {}).PAPERCLIP_API_KEY, t);
+  on.before_prompt_build({ prompt: wake(t) }, { sessionKey: "agent:pool:paperclip:issue:i1" });
+  assert.deepEqual(on.resolve_exec_env({ sessionKey: "agent:pool:paperclip:issue:i1" }, {}), {});
+});
