@@ -170,3 +170,81 @@ test("fallback: missing file or no template -> empty env, no throw", () => {
   assert.deepEqual(getEnvWithFallback("agent:nofile:x", { keyPathTemplate: tpl }), {});
   assert.deepEqual(getEnvWithFallback("agent:nofile:x", {}), {});
 });
+
+// --- wake harvest (OPE-14018) ---------------------------------------------
+// The Paperclip openclaw_gateway adapter hands the run key only as wake text. before_prompt_build
+// reads it from the current request into the same in-memory store the push uses.
+const harvestFromMessage = (rk as any).harvestFromMessage ?? (() => { throw new Error("harvestFromMessage not exported"); });
+const fakeJwt = (exp: number) => ["ey" + "JhbGciOiJIUzI1NiJ9",
+  Buffer.from(JSON.stringify({ sub: "seat", exp })).toString("base64url"), "c2ln"].join(".");
+const wake = (tok: string) => [
+  "Paperclip wake event for a cloud adapter.",
+  "PAPERCLIP_RUN_ID=run-123",
+  "PAPERCLIP_AGENT_ID=a1",
+  "PAPERCLIP_API_URL=http://pc:3100/",
+  "PAPERCLIP_TASK_ID=t1",
+  `PAPERCLIP_API_KEY=${tok}`,
+  "Load PAPERCLIP_API_KEY from ~/.openclaw/workspace/paperclip-claimed-api-key.json",
+].join("\n");
+
+test("harvest: parses key, run id and api url from the wake text", () => {
+  const t = fakeJwt(Math.floor(Date.now() / 1000) + 600);
+  assert.deepEqual(harvestFromMessage(wake(t)), { token: t, runId: "run-123", apiUrl: "http://pc:3100/" });
+});
+test("harvest: no key line, a placeholder or a path is not a key", () => {
+  assert.equal(harvestFromMessage("hello"), undefined);
+  assert.equal(harvestFromMessage(""), undefined);
+  assert.equal(harvestFromMessage(undefined), undefined);
+  assert.equal(harvestFromMessage("Load PAPERCLIP_API_KEY from ~/x.json"), undefined);
+  assert.equal(harvestFromMessage("PAPERCLIP_API_KEY=<token>"), undefined);
+  assert.equal(harvestFromMessage("PAPERCLIP_API_KEY=$(cat ~/k)"), undefined);
+  assert.equal(harvestFromMessage("PAPERCLIP_API_KEY=short"), undefined);
+});
+test("harvest: key in the middle of a line (quoted text) is ignored", () => {
+  assert.equal(harvestFromMessage(`comment: please run PAPERCLIP_API_KEY=${fakeJwt(9e9)} now`), undefined);
+});
+
+// Fake plugin host: captures registered handlers.
+function host(pluginConfig: Record<string, unknown> = {}) {
+  const on: Record<string, Function> = {};
+  const warns: string[] = [];
+  const api = { pluginConfig, on: (n: string, f: Function) => { on[n] = f; }, registerGatewayMethod: () => {}, logger: { warn: (m: string) => warns.push(m) } };
+  (rk.default as any).register(api);
+  return { on, warns };
+}
+test("hook: before_prompt_build harvests into the session, resolve_exec_env returns it", () => {
+  const { on } = host({ apiUrl: "http://cfg:3100" });
+  const t = fakeJwt(Math.floor(Date.now() / 1000) + 600);
+  const sk = "agent:pool:paperclip:run:run-999";
+  const r = on.before_prompt_build({ prompt: "x", currentUserMessage: wake(t) }, { sessionKey: sk });
+  assert.equal(r, undefined, "the hook adds no prompt context");
+  assert.deepEqual(on.resolve_exec_env({ sessionKey: sk }, {}),
+    { PAPERCLIP_API_KEY: t, PAPERCLIP_RUN_ID: "run-999", PAPERCLIP_API_URL: "http://pc:3100/" });
+});
+test("hook: a later turn without the key keeps the harvested key", () => {
+  const { on } = host();
+  const t = fakeJwt(Math.floor(Date.now() / 1000) + 600);
+  const sk = "agent:pool:paperclip:run:run-k";
+  on.before_prompt_build({ currentUserMessage: wake(t) }, { sessionKey: sk });
+  on.before_prompt_build({ currentUserMessage: "" }, { sessionKey: sk });
+  on.before_prompt_build({ currentUserMessage: "continue" }, { sessionKey: sk });
+  assert.equal(on.resolve_exec_env({ sessionKey: sk }, {}).PAPERCLIP_API_KEY, t);
+});
+test("hook: only paperclip sessions are harvested", () => {
+  const { on } = host();
+  const sk = "agent:pool:main";
+  on.before_prompt_build({ currentUserMessage: wake(fakeJwt(9e9)) }, { sessionKey: sk });
+  assert.deepEqual(on.resolve_exec_env({ sessionKey: sk }, {}), {});
+});
+test("hook: ttl follows the JWT exp, an expired JWT is not stored", () => {
+  const { on } = host();
+  const sk = "agent:pool:paperclip:run:run-exp";
+  on.before_prompt_build({ currentUserMessage: wake(fakeJwt(Math.floor(Date.now() / 1000) - 5)) }, { sessionKey: sk });
+  assert.deepEqual(on.resolve_exec_env({ sessionKey: sk }, {}), {});
+});
+test("hook: the key never reaches the log", () => {
+  const { on, warns } = host();
+  const t = fakeJwt(Math.floor(Date.now() / 1000) + 600);
+  on.before_prompt_build({ currentUserMessage: wake(t) }, { sessionKey: "agent:pool:paperclip:run:run-log" });
+  assert.ok(warns.every((w) => !w.includes(t)));
+});
