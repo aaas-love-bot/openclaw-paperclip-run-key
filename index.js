@@ -1,5 +1,3 @@
-let definePluginEntry     ;
-try { ({ definePluginEntry } = await import("openclaw/plugin-sdk/plugin-entry")); } catch { definePluginEntry = (x     ) => x; }
 
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { relative, resolve } from "node:path";
@@ -159,7 +157,9 @@ export function jwtTtlSec(token        , now = Date.now())                     {
 
 const PAPERCLIP_SESSION = /^agent:[^:]+:paperclip(:|$)/;
 
-export default definePluginEntry({
+// Plain object entry: OpenClaw require()s the entry, so no top-level await and no SDK import (0.3.2).
+// resolvePluginModuleExport accepts { id, register }; the config schema comes from openclaw.plugin.json.
+export default {
   id: "paperclip-run-key",
   name: "Paperclip run key",
   description: "Run-scoped PAPERCLIP_API_KEY, PAPERCLIP_RUN_ID and PAPERCLIP_API_URL in exec env, memory only",
@@ -197,4 +197,4 @@ export default definePluginEntry({
       log: (m        ) => api?.logger?.warn?.(m),
     }));
   },
-});
+};
