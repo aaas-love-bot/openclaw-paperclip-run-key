@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.1
+
+- Packaging fix: the plugin entry is now plain JS (`index.js`, made from the former `index.ts` by
+  `module.stripTypeScriptTypes`, no logic change). OpenClaw's own TS compile of `index.ts` failed with
+  `SyntaxError: Unexpected identifier 'Promise'`, so the plugin never loaded on the gateway. Same convention
+  as the other gateway plugins (`extensions: ["./index.js"]`).
+
+## 0.3.0
+
+- New `before_prompt_build` hook takes the run key from the wake text. The Paperclip `openclaw_gateway`
+  adapter sends the key only as a `PAPERCLIP_API_KEY=<token>` line in the wake, never as a push. Only a whole
+  line with a token-shaped value counts. `PAPERCLIP_RUN_ID` comes from the run session key (or the wake
+  line), `PAPERCLIP_API_URL` from the wake line. Only `agent:<id>:paperclip...` sessions are harvested.
+  Without `currentUserMessage`, the hook falls back to the prompt only in `paperclip:run:<id>` sessions.
+  The TTL follows the JWT `exp` claim. The hook needs
+  `plugins.entries.paperclip-run-key.hooks.allowConversationAccess: true` (OPE-14018).
+
 ## 0.2.0
 
 - **Breaking:** the config key `claimedApiKeyPath` is renamed to `claimedApiKeyPathTemplate` and must contain
