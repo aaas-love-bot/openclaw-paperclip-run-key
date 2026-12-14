@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2
+
+- Load fix: the entry no longer has a top-level `await import("openclaw/plugin-sdk/plugin-entry")`. OpenClaw
+  loads plugin entries with `require()`, which fails on an ESM graph with top-level await
+  (`ERR_REQUIRE_ASYNC_MODULE`), so 0.3.1 still never loaded on the gateway. The default export is now a plain
+  `{ id, name, description, register }` object, which OpenClaw's `resolvePluginModuleExport` accepts; the config
+  schema stays in `openclaw.plugin.json`. No logic change. New test loads the entry through `require()`.
+
 ## 0.3.1
 
 - Packaging fix: the plugin entry is now plain JS (`index.js`, made from the former `index.ts` by

@@ -264,3 +264,10 @@ test("package entry is plain JS that loads without a TS compile step (OpenClaw g
   const r = spawnSync(process.execPath, ["--no-experimental-strip-types", "--check", fileURLToPath(new URL(entry, import.meta.url))], { encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
 });
+test("package entry loads through require() like OpenClaw's loader (no top-level await)", () => {
+  const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
+  const entry = fileURLToPath(new URL(pkg.openclaw.extensions[0], import.meta.url));
+  const code = `const m = require(${JSON.stringify(entry)}); const d = m.default ?? m; if (typeof d.register !== "function" || d.id !== "paperclip-run-key") process.exit(3);`;
+  const r = spawnSync(process.execPath, ["-e", code], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+});
