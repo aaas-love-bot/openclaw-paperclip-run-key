@@ -1,10 +1,11 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, symlinkSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as rk from "./index.ts";
+import * as rk from "./index.js";
 const { setToken, getEnv, getEnvWithFallback, agentIdFrom, keyPathFor, parseKeyFile } = rk;
 const runIdFrom = (rk as any).runIdFrom ?? (() => { throw new Error("runIdFrom not exported"); });
 
@@ -88,7 +89,7 @@ test("fallback: a FIFO as key file gives no key and does not block", { skip: pro
   mkdirSync(join(dir, "seatF"), { recursive: true });
   execFileSync("mkfifo", [join(dir, "seatF", "claimed-api-key.json")]);
   // A blocking read would hang this process, so it runs in a child with a deadline.
-  const mod = new URL("./index.ts", import.meta.url).href;
+  const mod = new URL("./index.js", import.meta.url).href;
   const code = `const m = await import(${JSON.stringify(mod)}); console.log(JSON.stringify(m.getEnvWithFallback("agent:seatF:x", { keyPathTemplate: ${JSON.stringify(tpl)} })));`;
   const r = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", code], { timeout: 5000, encoding: "utf8" });
   assert.equal(r.error?.message ?? null, null, "the read must not block");
@@ -255,4 +256,11 @@ test("hook: without currentUserMessage only a run session falls back to the prom
   assert.equal(on.resolve_exec_env({ sessionKey: "agent:pool:paperclip:run:run-p" }, {}).PAPERCLIP_API_KEY, t);
   on.before_prompt_build({ prompt: wake(t) }, { sessionKey: "agent:pool:paperclip:issue:i1" });
   assert.deepEqual(on.resolve_exec_env({ sessionKey: "agent:pool:paperclip:issue:i1" }, {}), {});
+});
+test("package entry is plain JS that loads without a TS compile step (OpenClaw gateway load)", () => {
+  const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
+  const entry = pkg.openclaw.extensions[0];
+  assert.match(entry, /\.js$/, "entry must be .js: OpenClaw's own TS compile of index.ts fails with SyntaxError");
+  const r = spawnSync(process.execPath, ["--no-experimental-strip-types", "--check", fileURLToPath(new URL(entry, import.meta.url))], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
 });
